@@ -1,0 +1,5 @@
+*.nii
+*.nii.gz
+Results/fmri/outliers.1D
+Results/fmri/censor.1D
+Results/fmri/afni_commands_preprocessing.log

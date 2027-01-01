@@ -1,0 +1,4 @@
+q_fdr 0.001
+dof 79
+t_critical 4.3985
+r_critical 0.4435

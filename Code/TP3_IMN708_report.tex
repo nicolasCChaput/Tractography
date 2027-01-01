@@ -1,0 +1,712 @@
+\documentclass[11pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{float}
+\usepackage[section]{placeins}
+\usepackage{caption}
+\usepackage{amssymb}
+\usepackage{fancyvrb}
+\usepackage{fvextra}
+\usepackage{url}
+\def\UrlBreaks{\do\/\do\_\do\.\do\-}
+
+\title{IMN530 -- TP 3 : Fusion IRM de diffusion et fonctionnelle}
+\author{Thomas Alexandre and Nicolas Claveau-Chaput}
+\date{\today}
+
+\begin{document}
+\maketitle
+\begin{Verbatim}
+#All Usage examples (also found in the main to paste into the terminal):
+#   python main.py tensor_estimation
+#   python main.py information_from_tensor
+#   python main.py deterministic_tracking --number_of_seeds 100000 
+--fa_threshold 0.1 --step_size 0.5 --angular_constraint 45
+#   python main.py fmri_preprocessing --fmri ../Data/fmri.nii.gz 
+--ideal ../Data/ideal.txt --out_dir ../Results/fmri --fwhm 5 --outlier_frac 0.05
+#   python main.py fmri_activation --fmri_dir ../Results/fmri --ideal ../Data/ideal.txt 
+--q 0.001 --min_voxels 20 --max_regions 8
+#   python main.py fmri_figures --fmri_dir ../Results/fmri --ideal ../Data/ideal.txt 
+--names ../Results/fmri/region_names.txt
+#   python main.py fusion --fmri_mean ../Results/fmri/fmri_mean.nii.gz --labels 
+../Results/fmri/activation_labels.nii.gz --fmri_mask ../Results/fmri/fmri_mask.nii.gz 
+--dwi ../Data/dmri.nii.gz --t1 ../Data/t1.nii.gz --tractogram ../Results/tracking.tck 
+--names ../Results/fmri/region_names.txt --out_dir ../Results/fusion
+
+\end{Verbatim}
+
+%==========================================================
+\section{Question 1 : IRM fonctionnelle (40 pts)}
+
+Utilisez le fichier fourni fmri.nii. Ce fichier correspond à une tâche visuospatiale appelée Roland acquise pendant 85 points dans le temps. Le fichier ideal.txt contient un vecteur 85x1 représentant le \og ideal time course \fg{} pour cette tâche. Le fichier est déjà convolué avec la fonction de réponse hémodynamique (HRF).
+
+\begin{enumerate}
+    \item[a)] Faites les étapes nécessaires (ex : preprocessing) avant de pouvoir utiliser ces données à l'étape b. Décrivez et illustrez toutes les étapes de reconstruction utilisées, les choix faits, les paramètres choisis, etc.
+    \item[b)] Segmentez les régions d'activations les plus importantes. Par \og zone d'activation \fg{}, on entend les régions les mieux corrélées avec la tâche. Justifiez vos choix et donnez une étiquette (i.e. un nom) à chaque zone. Décrivez votre choix de technique de segmentation.
+    \item[c)] Faites deux figures résumant vos zones d'activation, une en 2D et l'autre en 3D.
+\end{enumerate}
+
+\subsection{Réponse a)}
+
+\subsubsection*{How to run the code}
+This part of the homework was done using AFNI in wsl. Some assistance from Claude was required to properly call the functions and methods of AFNI through wsl. The file  \texttt{Code/afni\_utils.py} contains the code bridge for wsl. The code can also be run with Linux through a simple installation of AFNI inside the   \texttt{./Code} folder.
+
+\subsubsection*{Input data and the goal}
+Before going through the preprocessing, here is a short summary of the data we were given:
+\begin{itemize}
+    \item \texttt{fmri.nii}: 85 volumes of $64 \times 64 \times 50$ voxels of $3.75 \times 3.75 \times 3$\,mm, acquired with a TR of 3.864\,s for a run of about 328\,s.
+    \item \texttt{ideal.txt}: 85 values, one per volume. It represents a block design with 8 rest volumes at the start followed by task and rest blocks of about 8 TR each. One full cycle therefore lasts 16 TR (about 62\,s). This vector is already convolved with the HRF.
+\end{itemize}
+
+The goal of the preprocessing is to make the time series of every voxel comparable to this ideal vector so that we can use them in 1b). To do so, we want to remove the spatial noise and the dependence on the absolute intensity of each voxel without damaging the main component of the signal. The slow drifts are not removed at this step since they are modeled directly in the GLM of 1b).
+
+\subsubsection*{Command}
+All the preprocessing steps as well as the figure are produced with this command (run from the \texttt{Code} folder):
+
+\begin{Verbatim}[breaklines=true]
+python main.py fmri_preprocessing --fmri ../Data/fmri.nii.gz --ideal ../Data/ideal.txt --out_dir ../Results/fmri --fwhm 5 --outlier_frac 0.05
+\end{Verbatim}
+
+Since the data was already motion corrected, no volume registration was done.
+Here are the steps applied, in order, each one with an AFNI program:
+
+\begin{enumerate}
+    \item \textbf{Outlier volumes (\texttt{3dToutcount})}: For each volume, we compute the fraction of brain voxels that are considered outliers once a cubic trend is removed from each voxel. If a volume has more than 5\,\% of outlier voxels, it is censored, meaning it is ignored in the means and in the GLM of 1b).
+    \item \textbf{Despiking (\texttt{3dDespike})}: Each voxel time series is fitted with a smooth curve and the isolated points that are too far from it are pulled back towards the curve. This way, a single spike cannot affect the correlation with the task.
+    \item \textbf{Brain mask (\texttt{3dTstat} + \texttt{3dAutomask})}: We compute the mean image of the kept volumes and then a brain mask from it. The voxels outside the mask only contain noise and would add useless statistical tests in 1b).
+    \item \textbf{Spatial smoothing (\texttt{3dBlurInMask})}: Gaussian kernel of 5\,mm FWHM (about 1.5 voxel) applied only inside the mask so that the background does not leak into the cortex. If we took a small kernel such as 2\,mm, the thermal noise would barely be reduced. On the contrary, a large kernel such as 10\,mm would risk merging neighbouring activation areas together. A kernel of 5\,mm is therefore a good balance between the two extremes.
+    \item \textbf{Scaling (\texttt{3dTstat} + \texttt{3dcalc})}: Each voxel is divided by its own temporal mean and multiplied by 100. The signal is then expressed in percent of its mean, which removes the differences of absolute intensity between voxels.
+\end{enumerate}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.9\linewidth]{../Results/fmri/fmri_preprocessing.png}
+    \caption{Preprocessing of the fMRI. (a) Outlier fraction of every volume, volume 79 is censored. (b) Mean image and brain mask. (c) Time series of the voxel best correlated with the task, before (gray) and after (blue) the preprocessing, with the ideal time course (red). (d) Temporal SNR of the brain voxels before and after the preprocessing.}
+    \label{fig:fmri_preproc}
+\end{figure}
+
+As we can see in figure \ref{fig:fmri_preproc}c, the preprocessed signal follows the blocks of the task much more clearly than the raw signal. Figure \ref{fig:fmri_preproc}d also shows that the median temporal SNR of the brain voxels goes from 66 to 159, so the preprocessing more than doubled it. The output used in 1b) is \texttt{Results/fmri/fmri\_preproc.nii.gz}, along with the mask \texttt{fmri\_mask.nii.gz} and the censor file \texttt{censor.1D}.
+
+\subsection{Réponse b)}
+
+\subsubsection*{Command}
+The segmentation is produced with this command (run from the \texttt{Code} folder), using the outputs of 1a):
+
+\begin{Verbatim}[breaklines=true]
+python main.py fmri_activation --fmri_dir ../Results/fmri --ideal ../Data/ideal.txt --q 0.001 --min_voxels 20 --max_regions 8
+\end{Verbatim}
+
+As defined in the statement, an activation area is a group of neighbouring voxels whose signal is significantly correlated with the task. We only look for positive activation, meaning the BOLD signal goes up during the task. The segmentation is done in three steps:
+
+\begin{enumerate}
+    \item \textbf{GLM (\texttt{3dDeconvolve})}: Each voxel time series is modeled as $y = \beta \cdot \text{ideal} + \text{drift} + \text{noise}$. The censored volume is ignored. Since the data is in percent of its mean (see 1a)), $\beta$ directly represents the BOLD change in \%. We then get a $t$ value for each voxel with 79 degrees of freedom.
+    \item \textbf{Statistical threshold}: About 40\,000 voxels are tested. If we used a simple threshold of $p < 0.001$, about 40 voxels would pass by pure chance. This is why we apply a correction which controls the false discovery rate at $q = 0.001$. This gives a threshold of $t > 4.40$ and 692 significant voxels.
+    \item \textbf{Segmentation (connected components)}: The significant voxels are grouped into connected components (18-connectivity, i.e. faces and edges). We chose this technique since it is simple and directly follows the statistical map: an area is simply a set of significant voxels that touch each other. Clusters smaller than 20 voxels are removed since they are most likely noise or vessels. One cluster of 31 voxels was also removed since it was on the edge of the brain mask where, as seen in class, the signal most likely comes from eye movements and sinus artifacts.
+\end{enumerate}
+
+\subsubsection*{Activation areas}
+Five areas remain after the segmentation. Each one was named from its position in the brain as seen on the mean EPI image.
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{|c|l|c|c|c|c|}
+        \hline
+        \# & Name & Voxels & Volume (cm$^3$) & Peak $t$ & Peak $r$ \\
+        \hline
+        1 & Right top-back & 203 & 8.6 & 10.6 & 0.77 \\
+        2 & Left top-back & 176 & 7.4 & 10.3 & 0.76 \\
+        3 & Right deep centre-back & 44 & 1.9 & 9.4 & 0.73 \\
+        4 & Left deep centre-back & 44 & 1.9 & 8.6 & 0.70 \\
+        5 & Left lower-back & 31 & 1.3 & 7.5 & 0.65 \\
+        \hline
+    \end{tabular}
+    \caption{Activation areas found in part 1b), sorted by size.}
+    \label{tab:fmri_areas}
+\end{table}
+
+Areas 1 and 2 are clearly the largest and the best correlated with the task. They are located on each side of the brain, at the top and towards the back. Areas 3 and 4 are smaller, deeper and closer to the middle of the brain, while area 5 is lower, on the left and also towards the back. It is therefore possible to say that all the areas are at the back of the brain, which is expected for a visuospatial task since this part of the brain handles vision and the position of objects in space.
+
+The full table of results (centroids, peak voxel, mean $\beta$) can be found in \texttt{Results/fmri/activation\_regions.csv} and the label map in \texttt{activation\_labels.nii.gz}.
+
+\subsection{Réponse c)}
+
+\subsubsection*{2D figure}
+The 2D figure is produced with this command (run from the \texttt{Code} folder), using the outputs of 1a) and 1b):
+
+\begin{Verbatim}[breaklines=true]
+python main.py fmri_figures --fmri_dir ../Results/fmri --ideal ../Data/ideal.txt --names ../Results/fmri/region_names.txt
+\end{Verbatim}
+
+The file \texttt{region\_names.txt} only contains a short name for each area that is used in the legend. These names simply describe where the area is in the brain.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{../Results/fmri/fmri_activation_2d.png}
+    \caption{2D summary of the activation areas. Top: the five areas seen from the side, from the back and from above, drawn over the brain image. Bottom left: slices of the brain seen from above, from bottom ($z = 12$) to top ($z = 40$), showing every voxel that passed the threshold (brighter = stronger link with the task). Bottom right: average signal of each area compared with the ideal time course of the task.}
+    \label{fig:fmri_2d}
+\end{figure}
+
+The top row shows each area as if the brain was transparent: each area is projected onto three planes so all of them can be seen in one image. When two areas overlap along the same line of sight, the one with the strongest link to the task is shown in front. Like in table \ref{tab:fmri_areas}, we see that all the activity is at the back of the brain. Areas 1 and 2 are the largest, one on each side near the top, areas 3 and 4 are deeper and closer to the middle, and area 5 is lower, on the left.
+
+The slices in the bottom left show the same result, but without grouping the voxels into areas. We can also see a few isolated voxels at the front edge of the brain (around $z = 20$ to $24$). These are the edge voxels that were removed in 1b).
+
+Finally, the graph in the bottom right confirms the segmentation since the average signal of each area goes up during every task block and down during every rest block, following the ideal time course. The change is about 1\,\% of the signal.
+
+\subsubsection*{3D figure}
+Here is the visualisation of the results in MI-Brain. We loaded \texttt{fmri\_mean.nii.gz} as the background image and then \texttt{activation\_labels.nii.gz} on top of it.
+
+
+% TODO: Add Mi-Brain screenshot of the results
+\begin{figure}[H]
+    \centering
+    \IfFileExists{../Results/screenshots/fmri_activation_3d.png}{
+        \includegraphics[width=0.7\linewidth]{../Results/screenshots/fmri_activation_3d.png}
+    }{
+        \fbox{\parbox{0.7\linewidth}{\centering\vspace{2cm} MI-Brain screenshot to add:\\ \texttt{Results/screenshots/fmri\_activation\_3d.png} \vspace{2cm}}}
+    }
+    \caption{3D view of the five activation areas in MI-Brain, over the average brain image.}
+    \label{fig:fmri_3d}
+\end{figure}
+
+%==========================================================
+\section{Question 2 : IRM de diffusion (40 pts)}
+
+Utilisez le fichier dmri.nii et le fichier gradient\_directions\_b-values.txt.
+
+\begin{enumerate}
+    \item[a)] Codez une estimation des tenseurs par la méthode des moindres carrés. Sauvegardez vos tenseurs comme un fichier nifti, puis visualisez-les pour vous assurer qu'il n'y a pas d'erreur.
+    \item[b)] Calculez les informations suivantes à partir du tenseur :
+    \begin{enumerate}
+        \item[i.] Directions principales (peaks). Visualisez-les dans MI-Brain.
+        \item[ii.] Estimez les cartes de FA et d'ADC. Illustrez-les. Quelles sont les unités de la FA et de l'ADC?
+        \item[iii.] (Bonus : 2 pts) Calculez et affichez la carte RGB.
+    \end{enumerate}
+    \item[c)] Codez une tractographie déterministe. Reconstruisez le réseau de matière blanche à partir de $\sim$100\,000 seeds aléatoirement placées dans la matière blanche. Illustrez le résultat dans MI-Brain.
+\end{enumerate}
+
+\subsection{Réponse a)}
+What we were given in this section was a file containing the signal from the MRI machine called dmri.nii and a seperate file containing the gradient directions (b vectors)
+and b values called gradient\_directions\_b-values.txt. \\
+
+Quick summary of my understanding of the inputs:
+A dmri.nii file contains multiple "volumes" of a subjects brain. The values encoded in the voxels of this subjects brain are intensity values.
+These intensity values differ based on the tissue in that region which is why the s0 volume is useful. It serves as a way to normalize the other volumes at all points
+for tissue differences because it captures the intensity of a certain voxel in the brain without looking at the diffusion in any direction for any time. 
+Every other volume measures the intensity after a certain diffusion time in a certain direction. The diffusion in a certain direction is later found from the relationship between S and S0 using
+the natural logarithm because it gives the ability to have big seperations along y for small differences along x or in other words small differences in intensity report 
+to bigger differences in the diffusion values. The b-val and b-vec file describe the directions that were measured in and the b value is the intensity loss for that direction. 
+
+How the code was built:
+To code the tensor fit I used the formulas given in class: \\
+Equation relating the diffusion tensor to the diffusion signal: \\
+$$S(b, g) = S_0 e^{-bg^T D g }$$
+We can use the tensor least-squares estimation to solve for D in matrix form. \\
+X = DB \\
+Where X represents the signal $X = \frac{-1}{b} [\frac{\ln(S(g^{-1}))}{S_0} ... \frac{\ln(S(g^{N}))}{S_0}]^T$ \\
+Code:
+\begin{verbatim}
+    ratio = np.clip(S / np.where(S0 > 0, S0, np.inf), 1e-6, 1.0)
+    X = np.where(S0 > 0, (-1/1000) * np.log(ratio), 0)
+\end{verbatim}
+Let B denote the matrix representing the b vectors and b values such that B satisfies solving $D = (B^T B)^{-1} sB^T X$.
+From these constraints and by solving for this B matrix element-wise we determined that B needed to be built such that for every row i $[b^{i}_{xx} \ 2b^{i}_{xy} \ 2b^{i}_{xz} \ b^{i}_{yy} \ 2b^{i}_{yz} \ b^{i}_{zz}]$. \\
+Code:
+\begin{verbatim}
+    dw = b_vecs_vals[:, 3] > 0
+    gx, gy, gz = b_vecs_vals[dw, :3].T
+    B = np.column_stack([gx*gx, 2*gx*gy, 2*gx*gz, gy*gy, 2*gy*gz, gz*gz])
+\end{verbatim}
+
+Finally, with X built from the signal and B built from the b-vals and b-vecs. We can solve the linear equation and fit the tensors.
+
+This result shown below is from applying the tensor fit algorithm directly to the data given in the TP.
+
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/noisy_tensor_estimation.png}
+    \captionof{figure}{Noisy dmri tensor estimation}
+\end{figure}
+
+I originally thought that to solve the issue of fitting tensors outside the brain that I should run DIPY's nlmeans denoising algorithm to clean the data up. 
+I also chose to run this algorithm because I could see a significant amount of background noise.
+However, this did not fully solve the issue. I still had some noise outside of the brain region. 
+Furthermore, tensors were being fitted to the skull which is clearly not intended and in certain areas inside the brain some tensors were being destroyed I think because of oversmoothing.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/tensor_estimation_denoise.png}
+    \captionof{figure}{Tensor Estimation with nlmeans denoise}
+\end{figure}
+
+Because of these issues, I removed the denoising step and I added a masking step where the t1 is registered to the diffusion weighted image and then a threshold is applied on the t1 image that creates a mask 
+that ensures we only keep the data inside the brain region in the dmri data. This also ensures we don't smooth out data in sensitive regions.
+
+\begin{verbatim}
+    python main.py tensor_estimation
+\end{verbatim}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/tensor_estimation.png}
+    \captionof{figure}{Tensor Estimation}
+\end{figure}
+
+\subsection{Réponse b)}
+
+For this section all of the maps are created once when the following command is run:
+
+\begin{verbatim}
+    python main.py information_from_tensor
+\end{verbatim}
+
+As for the units of this section, the units of the eigenvalues of the diffusion tensor will tell us the units of each of the metrics.
+From this equation, $ln(S / S_0) = -b \ g^T D g$ we can extrapolate what the units of the eigenvalues of D should be. \\
+$ln(S / S_0)$ being a ratio is unitless. And g being the gradient direction is also unitless. b however is in s/mm² therefore the units
+of the eigenvalues of D should b mm²/s to cancel that out.
+
+Peak directions:
+Steps to extract the peak directions:
+1. Take the diffusion tensor fit to every voxel and solve this equation from the class notes $D = X V X^{-1}$. Thankfully, using numpy this is just a one line equation.
+\begin{verbatim}
+    evals, evecs = np.linalg.eigh(D_3x3)
+\end{verbatim}
+2. Extract the principle direction by only keeping the last eigenvector since np.linalg.eigh returns the eigen vectors and eigen values in ascending order.
+\begin{verbatim}
+    e1 = evecs[..., :, 2].copy()
+\end{verbatim}
+
+With this we get the principle directions map overlaid on top of the FA map that I will explain how we got in the next step:
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/principle_directions.png}
+    \captionof{figure}{Principle Direction Map}
+\end{figure}
+
+FA map:
+The FA map is found by calculating:
+$$FA = \sqrt{\frac{1}{2}} \frac{\sqrt{(\lambda_1 - \lambda_2)² + (\lambda_2 - \lambda_3)² + (\lambda_3 - \lambda_1)² }}{\sqrt{(\lambda_1²+\lambda_2²+\lambda_3²)}}$$
+And since we have eigenvalues added in the numerator and denominator, we get a ratio with no units.
+
+Code:
+\begin{verbatim}
+    # FA = sqrt(1/2) * sqrt((l1-l2)² + (l2-l3)² + (l3-l1)²) / sqrt(l1² + l2² + l3²)
+    numerator   = np.sqrt((l1 - l2)**2 + (l2 - l3)**2 + (l3 - l1)**2)
+    denominator = np.sqrt(l1**2 + l2**2 + l3**2)
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        FA = np.where(denominator > 0, np.sqrt(0.5) * numerator / denominator, 0)
+    # Ensure a good range
+    FA = np.clip(FA, 0, 1)
+\end{verbatim}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/fa_map.png}
+    \captionof{figure}{FA Map}
+\end{figure}
+
+ADC map:
+The Average Diffusion Coefficient map was found by calculating the average of the eigenvalues of each diffusion tensor. This makes sense because
+the eigenvalues represent the coefficient of diffusion in each direction and therefore averaging them would give us the average coefficient of diffusion.
+Code:
+\begin{verbatim}
+    ADC = (l1 + l2 + l3) / 3
+\end{verbatim}
+Since there are only eigenvalues added on the numerator, then the units of the ADC are mm²/s.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/adc_map.png}
+    \captionof{figure}{ADC Map}
+\end{figure}
+
+\subsection{Réponse c)}
+How the tractography algorithm was built: \\
+We used the parameters given in the class slides entitled: \\
+Tractographie: De quoi a-t-on besoin? \\
+1. Tracking Mask, 2. Seeding mask, 3. step size, 4. Interpolation, 5. Stopping Criteria and 6. Angular constraint. \\
+And from a further slide we have the general form of a deterinistic algorithm:
+\begin{verbatim}
+    From each seed point
+    • Take step s in principal direction of the field of
+    peaks
+    • Stop:
+        if anisotropy measure (FA) < thresh
+        if step outside the wm mask
+        if curving angle > q
+\end{verbatim}
+
+To call our deterministic tracking function only 4 parameters need to be specified: deterministic\_tracking(number\_of\_seeds,fa\_threshold, step\_size, angular\_constraint).
+
+How each of the needed elements are defined: \\
+1. The tracking mask: the tracking mask is calculated by applying a threshold on the FA map and setting all voxels where the threshold is met to 1. \\
+2. The seeding mask: the seeding mask is gotten by copying the tracking mask. \\
+3. Step size: The step size is specified when the function is called. \\
+4. Interpolation: Is hard coded as a rounding of the coordinates to a specific voxel. \\
+5. Stopping Criteria: Is reached when violating the angualar constraint or leaving the tracking mask. \\
+6. Anglar constraint: Is defined when the function is called. \\
+
+How each of the needed elements are used: \\
+1. The tracking mask: The tracking continues so long as we don't leave the tracking mask. \\
+2. The seeding mask: The seeds are chosen from the valid coordinates in this mask. No same coordinate is seeded from twice. \\
+3. Step size: The step size is used when going to the next coordinate coordinate = coordinate + (step\_size * direction\_at\_coordinate) / voxel\_size \\
+4. Interpolation: The rounding to the voxel that should occupy that position \\ 
+idx = tuple(np.round(coordinate).astype(int)) \\
+5. Stopping Criteria: We are still in tracking mask and the angular constraint is not violated  while(tracking\_mask[idx] == True and stop == False):  \\
+if np.dot(direction\_at\_coordinate, previous\_direction) < np.cos(np.deg2rad(angular\_constraint)): stop = True \\
+6. Anglar constraint: Used in the calculation of the stopping criteria as seen in 5. 
+
+Angle calculation:
+The angle calculation for me was the hardest part:
+After trying other formulas, I settled on 
+$\theta = \arccos(\frac{A \dot B}{||A|| \ ||B||})$.
+This formula has the benefit of being extremely easy to use with the information that we have and works no matter the direction of A and B.
+\begin{verbatim}
+np.dot(direction_at_coordinate, previous_direction)<np.cos(np.deg2rad(angular_constraint))
+\end{verbatim}
+
+I also implemented other elements that we talked about in class: \\
+We set a maximum number of steps for our streamlines by limiting the length of our streamlines to 200mm. If the algorithm is called with a step size of 0.5mm 
+then it will do a max of 400 iterations. \\
+For any seed point, the algorithm starts from the principle direction and the 180 degrees of the principle direction this matches the principle that the diffusion data is symmetric.
+For saving I chose the tck format.
+
+This tractogram was run with the command:
+\begin{verbatim}
+    python main.py deterministic_tracking --number_of_seeds 100000 
+    --fa_threshold 0.1 --step_size 0.5 --angular_constraint 45
+\end{verbatim}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/det_tracking.png}
+    \captionof{figure}{Deterministic Tractogram}
+\end{figure}
+
+%==========================================================
+\section{Question 3 : Fusion de modalités (20 pts)}
+
+Fusionnez les images fonctionnelles, de diffusion et anatomique ensemble par recalage. Quelles zones fonctionnelles (retrouvées à la question 1) sont connectées par au moins une fibre de tractographie? Décrivez votre approche. Justifiez l'outil et l'espace dans lequel vous recalez (espace de l'IRMf, de l'IRMd, anatomique ou MNI).
+
+\subsection{Réponse}
+Tools:
+ANTs for registration.
+Nibabel for working with nifti's.
+Dipy for loading, saving, and working with tractograms as objects.
+
+Space:
+For registering the fMRI space to the dMRI space, we used the fMRI, T1 and dMRI spaces.
+
+Our approach:
+For our approach, we needed to split the registration into multiple steps.
+The goal of this secton was to find all the pairs of functional MRI zones for which there is at least 1 streamline from the generated tractogram from the subject that connects the two regions. \\
+To attain that goal:
+Firstly, we needed to load the b0 volume as the dMRI volume for the registration steps. \\
+Secondly, we need to register the T1 to the b0 volume and the fMRI to the T1. This is because the T1 is a much higher resolution and is therefore a good intermediary for this step. 
+Furthermore, this will be helpful for displaying our data since we will now have the T1 in the dMRI space. So we will be able to display our results the same way as the example figures are
+displayed with the T1 image, the fMRI regions and the streamlines overlayed.
+With this result we will have the 2 transformations that will register the fMRI to the dMRI space. \\
+Thirdly, using the transforms found in the previous step move the labels from the fMRI space to the dMRI space. \\
+Fourthly, we need to find the start and end zones of a streamline. We find the start and end voxels of that streamline and compare that with the labels matrix built in the first step of the project. \\
+Lastly, we need to save all the streamlines that start and end in the chosen zones. They become there own "tractograms" or bundles. 
+
+To show the results, we decided to display the results such as it is displayed in the TP question as mentioned earlier.
+
+To get these files, run the line below exactly as it is in the main.
+\begin{verbatim}
+    python main.py fusion --fmri_mean ../Results/fmri/fmri_mean.nii.gz --labels 
+    ../Results/fmri/activation_labels.nii.gz --fmri_mask ../Results/fmri/fmri_mask.nii.gz --dwi 
+    ../Data/dmri.nii.gz --t1 ../Data/t1.nii.gz --tractogram ../Results/tracking.tck --names 
+    ../Results/fmri/region_names.txt --out_dir ../Results/fusion
+\end{verbatim}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/region_3_to_region_5.png}
+    \captionof{figure}{Streamlines connecting fMRI region 3 to 5}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/region_1_to_region_2.png}
+    \captionof{figure}{Streamlines connecting fMRI region 1 to 2}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\linewidth]{../Results/screenshots/region_3_to_region_4.png}
+    \captionof{figure}{Streamlines connecting fMRI region 3 to 4}
+\end{figure}
+
+
+%==========================================================
+\section{Question 4 : Idées avancées IMN708 maîtrise}
+
+Choisir 3 articles et expliquez-les.
+
+\newpage
+
+\subsection{Thomas Alexandre's question 4}
+\subsubsection{[8] Rheault, F., De Benedictis, A., Daducci, A., Maffei, C., Tax, C. M., Romascano, D., ... \& Descoteaux, M.
+(2020). Tractostorm: The what, why, and how of tractography dissection reproducibility. Human brain mapping, 41(7), 1859-1874.}
+
+I would like to start of by saying that I thoroughly enjoyed reading the article because it was well written and easy to understand.
+
+\paragraph{New terms and concepts from this article}
+I learned a couple of new terms and concepts from this article. Firstly, I learned that Inter-rater is the comparison between raters 
+and Intra-rater is the comparison within a same rater. Furthermore, I learned that a dice score is a measure of overlap between 2 sets
+given by this formula $Dice = 2 \times |A \cap B| / (|A| + |B|)$ and finally I learned that PyT stands for the pyramidal tract and is composed
+of multiple sub-tracts including the Cortical Spinal Tract (CST).
+
+\paragraph{General overview of the article}
+The main goal of the tractostorm article is to offer advice for harmonizing the protocols used for White Matter Bundle segmentation. 
+By having a harmonized and reproducible protocol. The autor states that the resulting segmentations will be able to be used for evaluating 
+WM morphology, asymmetries, and can be associated with specific functions.
+Throughout the article, the author suggests what to do and not do when performing a study that relies on bundle segmentation.
+Coming to a specific defined set of rules would result in robust bundle-based statistics which would allow for reproducible results allowing 
+the conformation and comparison of results across studies.
+These statistics could be from the diffusion values of a bundle, values along a bundle, asymetry values and/or others.
+This study tested the manual segmentation of bundles from experts and non-experts to analyze the effects of differences between same subjects 
+and subjects across groups with differing expertise 
+This allowed the author to have a global overview of the effect of manual segmentation on segmented bundle variability.
+They tested this by giving the participants identical datasets to segment blindly more than once. 
+They applied certain transformations on the datasets so the participants wouldn't notice the data was the same. 
+They used voxel-wise dice and streamline-wise dice scores to analyze the differences in the segmented bundles. 
+They used 11 neuroanatomist experts and 13 non-experts who understood dMRI and tractography.
+They used 5 independent tractograms for a total of 15 tractograms.
+Each participant received their randomly named datasets, a document containing instructions for the segmentation and a general overview of a segmentation as an example.
+They found that on average experts produce smaller bundles than non experts.
+The range of values for segmentation is wider for non experts.
+To accurately segment each bundle of interest a study will need to be made for each bundle where descisions are made for a certain set of rules for a certain Bundle of Interest.
+This work illustrates that intra-rater and inter-rater agreement is far from perfect even when following a strict and “simple” segmentation protocol. 
+The intra-rater and inter-rater agreement must be taken into account when researchers compare bundles obtained from manual segmentations. 
+The similarity between both groups indicates that with the right protocol, it would be possible to train people without anatomical background to perform tasks with results and quality similar to experts. \\
+Most importantly, for a study using segmentations from different participants the intra-rater and inter-rater agreement should be computed to ensure the validity and reproducibility of results. 
+
+
+\paragraph{Explain the method for the seperation of bundles}
+Bundle segmentation is the action isolating streamlines based on priors. 
+A document was given to each participant in the research study describing inclusion and exculsion regions of interest to be drawn.
+These were defined from coregistered structural images.  
+Once these regions were defined, the software used automatically kept the streamlines corresponding to the criteria and this new set of streamlines was exported as a tractogram.
+
+\paragraph{What was well done?}
+The author tried to address the criticisms of the neuroanatomists before they did the segmentation by using the HCP dataset with 30 seeds per voxel.
+They used probabilistic pft on CSD FOD's to get as good coverage with plausible streamlines as possible while still having a compact number of streamlines 500 000 per hemisphere.
+
+\paragraph{What was not well done?}
+There are many many conjectures in the article. 
+This makes sense because it is suppose to serve as a reference for further studies and a discussion around the harmonization of protocols, 
+however perhaps some as these statements should have been either tested to show a real result in the paper or just left out.
+There are a lot of "best guesses" such as the following:
+In a situation where a segmentation plan can be defined in groups and techniques can be improved along iterations of the plan,
+the intra-rater and inter-rater agreement would likely go up. \\
+
+The author mentions that perhaps the segmentation of the bundles was even less specific because of the tractography algorithm.
+He also mentions that this may have affected the results. However, he did not try testing this hypothesis.
+
+\paragraph{What were the limitations of the article?}
+The articles stated goal was to help researchers understand the what, why and how of tractography dissection reproducibility. 
+However, the author nevers states any set of rules of formula that another researcher should follow if they want to have the most 
+reproducible segmentation pipeline as possible.
+In this article, there is only a wish list of ideas of how further studies should be set up. 
+I feel as though this article could have gone further into helping create a sort of check list rather than a spread out wish list over many paragraphs.
+
+\newpage
+\subsubsection{[2] The challenge of mapping the human connectome based on diffusion tractography. K. H. Maier-Hein,
+et al, M. Descoteaux. Nature Communications, 8 (1) , 2017.}
+
+\paragraph{New terms and concepts from this article}
+The concept of measuring tractography output by overlap and overreach scores.
+
+
+\paragraph{General overview of the article}
+The paper The challenge of mapping the human connectome based on diffusion tractography summarizes the findings of the ISMRM 2015 challenge. \\
+This challenge consisted of creating synthetic diffusion-weighted and T1 images from reconstructed tractograms of a single subject from the HCP dataset.
+This synthetic data was then sent to labs all over the world to test their tractography algorithms. 
+Most of the paper is a discussion about the general trends found in the reconstructions from the different labs.
+To evaluate, compare and find conclusions about the current state of tractography (at the time) across the world, the challenge chose these metrics for evaluation: \\
+Valid Connection (VC) ratio and the associated number of valid bundles (VB) \\
+False Positives corresponding to the Invalid Connection (IC) ratio and the associated number of invalid bundles (IB) \\
+Reconstructed Volumes Metrics, based on the bundle Volumetric Overlap (OL) and Volumetric Overreach (OR)
+
+
+\paragraph{What was well done?}
+The amount of pipelines that were ran on the same dataset is an incredible feat. The organizers of this challenge truly got data from around the world 
+(seemingly only the northern hemisphere). 
+The figures and graphics are quite well done and express simply the ideas that the author wanted to convey.
+
+\paragraph{What was not well done?}
+There was a choice made to use a specific tractography output with segmentation by experts to create a certain gold standard model.
+It is mentioned in the article that this might unfortunately favour statistically the algorithms that are more similar to the ones 
+used for the original tractogram generation and I fear that that may be too big of a contribution to overlook given the variability
+in the way different tractography algorithms reconstruct the tractograms.
+
+\paragraph{What were the limitations of the article?}
+What I mentioned in the previous section is obviously a limitation of the article.
+This article does not test how good a given algorithm is at reconstructing the white matter pathways of a random subjects brain.
+It measures how good a given algorithm is at reproducing exactly the output of another algorithm where the new algorithm does not 
+have access to that reconstruction. I still believe this is extremely useful but the results need to be seperated from the true goal 
+and why these algorithms were created in the first place.
+
+\newpage
+\subsubsection{[10] Poulin, P., Jörgens, D., Jodoin, P. M., \& Descoteaux, M. (2019). Tractography and machine learning:
+Current state and open challenges. Magnetic resonance imaging, 64, 37-48.}
+
+\paragraph{New terms and concepts from this article}
+I had never learned about machine learning concepts before reading this article. Therefore, every introduction to a machine learning model applied in tractography 
+was new to me.
+Self-Organizing maps, Random Forests, Multilayer Perceptrons, Gated Recurrent Units, Convolutional Neural Networks and Autoencoders were all concepts I was introduced to.
+
+\paragraph{General overview of the article}
+This article discusses the setup and evaluation of machine learning algorithms applied to tractography.
+To address the difficulties in classical tractography, the author reviews recent machine learning proposals. 
+These Approaches range from all the concepts in the new terms and concepts section.
+
+The author first introduces the currently available datasets and evaluation tools in the context of the useful features and weaknesses 
+when it comes to using them in machine learning.
+We see from his summary of each dataset, that they have their own upsides and downdsides and that we cannot simply pick any one of them 
+to train and run our machine learning algorithms.
+Essentially, the general pitfalls when looking at these datasets for use in machine learning is that either we have a phantom where we 
+know the ground truth or we have a human brain where we do not. 
+Neither of these are perfect to measure the performance of an algorithm for what really matters in tractography which is the extraction of white matter pathways 
+from a human brain without the ground truth.
+
+Second, the author provides a comprehensive review of existing ML-based tractography approaches. 
+For which we answer the questions given in the assignment rules: \\
+-What data is used for the input to the algorithms? \\
+Resampled DWI, SH, Raw DWI and fODF peaks \\
+-What are the other important parameters? \\
+Choice of ML Model, Temporal context, Spatial context, Prediction type and if there is Implicit stop or not \\
+-What are the advantages hoped for with the use of artifical intelligence? \\
+The hope is that the AI models will be able to construct more anatomically valid streamlines from learning from the training data and reconstructing the bundles as they have been seen previously but also informed from the specific subject data. \\
+- What are the disadvantages? \\
+One of the interesting disadvantages that the author states is that machine learning algorithms for tractography should not be expected to reconstruct bundles unseen during training, and thus should not be trusted to extend their reconstruction capabilities to new connections or new brain regions like traditional methods.
+Furthermore, the size of the training set can heavily affect the usability of a model since a model trained on more data will use more memory and cpu.
+They need to be trained in a specific way where you can ensure that training and testing data are seperate. These are parameters that do not need to be taken into account with traditional tractography algorithms. I.E. there are more dependencies. \\
+-How are the testing set, validation set and training set created? \\
+There is no standardized procedure. Training data consist of reference streamlines generated either by classical
+tractography algorithms on in vivo data or from ground-truth bundles of synthetic phantoms.
+\\
+Lastly,he describes important features for an appropriate evaluation framework.
+In the results and discussions section of this paper the author tries to compare the different ML algorithms that have been applied in the field. 
+However, he states that it is difficult to compare the different algorithms when they have been tested on different datasets or data that has been 
+processed differently. 
+Furthermore, the way that tractography is currently being evaluated does not give a hierarchical importance to the different metrics. 
+The algorithms do not know what to prioritize to have the "best" anatomical reconstruction. The metrics don't measure that.\\
+Within the same tractometry challenge of the ISMRM 2015 challenge, the different algorithms used different data, preprocessing and inputs to the 
+models which might make them in the end impossible to compare. 
+The reason they might be impossible to compare is that small variations in the setup might heavily affect the output metrics perhaps even enough 
+to change the rankings.
+
+The author then discusses the guidelines for a tractography evaluation framework. 
+First and foremost, an ideal data-driven tractography evaluation framework should come with a public and free-to-use dataset that anyone could 
+easily rely on that has had 
+experts anotate multiple different tractography algorithm outputs to create a gold standard. 
+There would also need to be an informed choice for what size of dataset to use due to the disadvantages of a large training set as described previously.
+
+\paragraph{What was well done?}
+The paper described very well the limitations and considerations of each dataset and method applied. 
+In this way, this work could be used as a reference for anyone wanting to get into this field and get an overview before reading more in depth each of 
+the methods stated. 
+\paragraph{What was not well done?}
+The author supposes that you already understand how the different machine learning methods work. 
+This article was written for people who already have a strong backround in machine learning.
+Given that the author only gives a general overview of the methods and yet still spends the time describing the methods it's confusing why he wouldn't take
+a more general science approach to the description of the methods used.
+\paragraph{What were the limitations of the article?}
+There are many limits to the article, such as the fact that the author did not mention that they were actually working on solving any of the issues that they mentioned. 
+They are simpling posing a critique and giving the solution without acting on it.
+
+\newpage
+
+\begingroup
+\linespread{1.6}\selectfont
+\setlength{\parskip}{1em}
+
+\subsection{Nicolas Claveau-Chaput's question 4}
+
+\subsubsection{Introduction}
+Supposing I became a researcher tomorrow, one of the topics I would like to explore is the at-home monitoring of concussions.
+
+For most concussion patients who are not athletes, follow-up with doctors ends at the diagnosis, unless the symptoms get worse.
+The patient is therefore left to judge their own recovery and decide when they can return to their normal activities.
+This is why I think it would be interesting to develop a method that would allow patients to do a light monitoring of their recovery at home.
+
+In the context of developing this kind of application, the symptoms of a concussion can be separated into two categories: cognitive symptoms and physical symptoms.
+Cognitive symptoms, such as difficulty concentrating, memory problems or slowed information processing, are not directly observable.
+They must therefore be evaluated using questionnaires or small memory and reaction time tests.
+On the other hand, physical symptoms are visible from the outside: loss of balance, lack of coordination, etc.
+In the clinic, from what I have seen online, balance is evaluated among other things with a standardized test, the BESS (Balance Error Scoring System),
+where the patient must hold different stances for 20 seconds.
+
+While searching online, I noticed that some applications already exist for this type of monitoring.
+However, their screening tests exclusively assess the cognitive symptoms of the person.
+The goal of my research would be to introduce the monitoring of physical symptoms in this kind of application using only the camera of a smartphone.
+The main challenges are therefore to obtain reliable measurements despite the variable quality of cameras, the lighting and the uncontrolled home environment,
+as well as the absence of a clinician to validate the results.
+
+\newpage
+\subsubsection{Hypothesis}
+The hypothesis of my project is that a neural network trained on videos of patients performing the BESS test would be able to identify and electronically quantify
+the physical deficits related to a concussion, with a precision comparable to that of a clinician.
+More precisely, I would expect a strong correlation between the scores computed by the application and those given by a clinician.
+
+Furthermore, since the tests could be repeated every day by the patient, I also expect the method to allow a better monitoring of the recovery progress.
+A patient whose scores stagnate or deteriorate from one day to the next could be detected earlier and be redirected to a doctor,
+which would help prevent a worsening of their condition or a premature return to activities.
+
+\newpage
+\subsubsection{Method}
+Considering that the goal is at-home monitoring, traditional medical imaging (MRI, CT scan) is not an option, especially since a concussion is generally invisible on these modalities.
+The most appropriate type of imaging is therefore RGB video captured by the smartphone's camera.
+To improve precision, we could also use the infrared depth sensor already present on some recent phones (or a small infrared accessory),
+which works on a principle similar to the Kinect, namely the projection of an infrared dot pattern to estimate the depth of the scene and detect the person.
+
+To analyze the videos, they would first be stabilized and normalized in intensity to reduce the effect of lighting.
+Then, the person would be separated from the background using image analysis and edge detection.
+A pose estimation (body tracking) algorithm would then extract the position of the main joints of the body in each frame.
+This would likely be much simpler if an infrared camera is available.
+Finally, a temporal filter could be applied to the whole to reduce detection noise from one frame to the next.
+
+From the movement trajectories obtained from the videos, we could compute features such as the amplitude and velocity of trunk sway,
+the sway area of the estimated center of mass and the number of balance errors for the BESS.
+These features could also be given to a neural network trained to predict a clinical score.
+To make sure the method really works, patients would perform the same tests in front of a clinician and we would check whether the application's scores resemble theirs.
+Basically, if both give roughly the same results, we can start to trust the application a little.
+Finally, by following patients throughout their recovery, we could see whether the application really manages to detect earlier those whose recovery is stagnating or getting worse.
+
+\endgroup
+
+%==========================================================
+\newpage
+\section{Use of generative AI}
+
+\subsection{Thomas Alexandre}
+Here is how I used Claude in this assignment:
+\begin{itemize}
+    \item To implement the displaying of the 3D fMRI labels.
+    \item For consultation, to explain concepts related to the class material.
+    \item For examples of how library functions can be used.
+    \item For help with creating useful comments.
+    \item To create redundant main calls.
+    \item To debug my code.
+\end{itemize}
+\subsection{Nicolas Claveau-Chaput}
+Here is how I used Claude in this assignment:
+\begin{itemize}
+    \item To implement redundant parts of the code, including the display of results and figures.
+    \item For consultation, to explain concepts related to the interpretation of the results, as well as the use and explanation of AFNI's methods.
+    \item To create file header templates.
+    \item To debug my code.
+\end{itemize}
+
+I always made sure to take ownership of and understand the code that Claude provided me.
+
+\end{document}

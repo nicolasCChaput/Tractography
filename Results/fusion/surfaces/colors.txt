@@ -1,0 +1,6 @@
+label	name	RGB
+1	Right_top-back	240 120 220
+2	Left_top-back	245 150 40
+3	Right_deep_centre-back	50 170 210
+4	Left_deep_centre-back	140 230 130
+5	Left_lower-back	40 60 220

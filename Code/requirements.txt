@@ -1,0 +1,9 @@
+numpy
+scipy
+nibabel
+matplotlib
+dipy
+antspyx
+antspynet
+vtk
+scikit-image
